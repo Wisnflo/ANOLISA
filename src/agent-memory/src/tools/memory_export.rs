@@ -16,6 +16,8 @@
 //! ```
 
 use std::collections::HashMap;
+use std::os::fd::AsFd;
+use std::path::Path;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -189,8 +191,26 @@ pub fn memory_export(svc: &MemoryService, filter: &ExportFilter) -> Result<Strin
             .to_string_lossy()
             .to_string();
 
-        let mut content = std::fs::read_to_string(path)
-            .map_err(|e| export_io_error(svc, &rel_path, "cannot read", e))?;
+        // Read via the mount root fd with openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)
+        // so a file or ancestor swapped for a symlink after WalkDir discovery cannot
+        // exfiltrate files outside the mount.
+        let mut content = match crate::safe_fs::read_to_string(
+            svc.mount.root_fd.as_fd(),
+            Path::new(&rel_path),
+        ) {
+            Ok(c) => c,
+            Err(MemoryError::Io(e)) => {
+                return Err(export_io_error(svc, &rel_path, "cannot read", e));
+            }
+            Err(e) => {
+                svc.audit_log(
+                    AuditEntry::new("mem_export")
+                        .path(&rel_path)
+                        .error(e.to_string()),
+                );
+                return Err(e);
+            }
+        };
 
         let is_task = rel_path.starts_with("tasks/");
         let (frontmatter, body) = if is_task {
@@ -427,5 +447,39 @@ mod tests {
         assert_eq!(fm.get("title").unwrap(), "Test");
         assert!(fm.contains_key("next_steps"));
         assert_eq!(body, Some("Body"));
+    }
+
+    #[test]
+    fn export_never_follows_symlinks_outside_mount() {
+        let (tmp, svc) = setup();
+        svc.write("notes/real.md", "real content", false).unwrap();
+
+        let outside_dir = tmp.path().join("outside-secret-dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret.md");
+        std::fs::write(&outside_file, "TOP_SECRET_OUTSIDE").unwrap();
+
+        std::os::unix::fs::symlink(&outside_file, svc.mount.root.join("notes/link.md")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, svc.mount.root.join("linked-dir")).unwrap();
+
+        let exported = memory_export(&svc, &ExportFilter::default()).unwrap();
+        assert!(exported.contains("real content"));
+        assert!(
+            !exported.contains("TOP_SECRET_OUTSIDE"),
+            "symlink targets outside the mount must never be exported: {exported}"
+        );
+    }
+
+    #[test]
+    fn export_reports_io_error_for_non_utf8_markdown() {
+        let (_tmp, svc) = setup();
+        std::fs::create_dir_all(svc.mount.root.join("notes")).unwrap();
+        std::fs::write(svc.mount.root.join("notes/bad.md"), [0xff, 0xfe, 0xfd]).unwrap();
+
+        let err = memory_export(&svc, &ExportFilter::default()).unwrap_err();
+        assert!(
+            matches!(err, MemoryError::Io(ref io_err) if io_err.to_string().contains("mem_export: cannot read 'notes/bad.md'")),
+            "expected wrapped mem_export I/O error, got {err:?}"
+        );
     }
 }
