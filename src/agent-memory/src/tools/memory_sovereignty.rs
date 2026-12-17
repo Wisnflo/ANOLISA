@@ -11,8 +11,8 @@
 //! - `memory_consent`: Set auto-memory preferences
 
 use std::collections::HashMap;
-use std::fs;
 use std::os::fd::AsFd;
+use std::path::Path;
 
 use serde::Serialize;
 use walkdir::WalkDir;
@@ -164,10 +164,20 @@ pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> 
             continue;
         }
 
-        let content = match fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
+        let rel_path = path
+            .strip_prefix(&svc.mount.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string();
+
+        // Read via the mount root fd with openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)
+        // so a file or ancestor swapped for a symlink after WalkDir discovery cannot
+        // exfiltrate files outside the mount.
+        let content =
+            match crate::safe_fs::read_to_string(svc.mount.root_fd.as_fd(), Path::new(&rel_path)) {
+                Ok(c) => c,
+                Err(_) => continue,
+            };
 
         let fm = parse_frontmatter_flat(&content);
         let source = fm.get("source").cloned().unwrap_or_default();
@@ -176,12 +186,6 @@ pub fn memory_auto_created(svc: &MemoryService, limit: usize) -> Result<String> 
         if !source.starts_with("auto-") {
             continue;
         }
-
-        let rel_path = path
-            .strip_prefix(&svc.mount.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
 
         let created_at = fm.get("created_at").cloned().unwrap_or_default();
         let title = fm.get("title").cloned().unwrap_or_else(|| rel_path.clone());
@@ -484,6 +488,8 @@ fn parse_frontmatter_flat(content: &str) -> HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -707,5 +713,45 @@ mod tests {
         assert!(is_source_allowed(&svc, "auto-consolidation"));
         assert!(is_source_allowed(&svc, "auto-capture"));
         assert!(is_source_allowed(&svc, "manual-observe"));
+    }
+
+    #[test]
+    fn memory_auto_created_ignores_symlinks_outside_mount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let svc = service_in(tmp.path());
+
+        svc.write(
+            "facts/lesson/auto.md",
+            "---\ntitle: Auto Lesson\ncategory: lesson\nsource: auto-capture\ncreated_at: 2026-06-11T12:00:00Z\n---\nauto body",
+            false,
+        )
+        .unwrap();
+        svc.write(
+            "facts/lesson/manual.md",
+            "---\ntitle: Manual Lesson\ncategory: lesson\nsource: manual-observe\n---\nmanual body",
+            false,
+        )
+        .unwrap();
+
+        let outside_dir = tmp.path().join("outside-secret-dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret.md");
+        fs::write(
+            &outside_file,
+            "---\ntitle: LEAKED_OUTSIDE_TITLE\ncategory: secret\nsource: auto-capture\n---\nsecret",
+        )
+        .unwrap();
+
+        std::os::unix::fs::symlink(&outside_file, svc.mount.root.join("facts/lesson/link.md"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside_dir, svc.mount.root.join("linked-dir")).unwrap();
+
+        let output = memory_auto_created(&svc, 10).unwrap();
+        assert!(output.contains("Auto Lesson"), "output: {output}");
+        assert!(!output.contains("Manual Lesson"), "output: {output}");
+        assert!(
+            !output.contains("LEAKED_OUTSIDE_TITLE"),
+            "symlink targets outside mount must never appear in memory_auto_created: {output}"
+        );
     }
 }
