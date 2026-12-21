@@ -10,6 +10,7 @@
 //! can be queried via the `mem_dream` MCP tool.
 
 use std::collections::HashMap;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 
 use chrono::Utc;
@@ -53,22 +54,28 @@ pub fn synthesize_profile(svc: &MemoryService) -> Result<UserProfile> {
         ..Default::default()
     };
 
+    let root_fd = svc.mount.root_fd.as_fd();
+    let root = &svc.mount.root;
+
     // Phase 1: Analyze session logs from .anolisa/session-logs/
     let session_logs_dir = svc.mount.meta_dir.join("session-logs");
-    if session_logs_dir.exists() {
-        analyze_session_logs(&session_logs_dir, &mut profile)?;
+    let session_logs_rel = session_logs_dir
+        .strip_prefix(root)
+        .unwrap_or(&session_logs_dir);
+    if crate::safe_fs::metadata(root_fd, session_logs_rel).is_ok_and(|m| m.is_dir()) {
+        analyze_session_logs(root_fd, root, &session_logs_dir, &mut profile)?;
     }
 
     // Phase 2: Analyze consolidated facts
-    let facts_dir = svc.mount.root.join("facts");
-    if facts_dir.exists() {
-        analyze_facts(&facts_dir, &mut profile)?;
+    let facts_dir = root.join("facts");
+    if crate::safe_fs::metadata(root_fd, Path::new("facts")).is_ok_and(|m| m.is_dir()) {
+        analyze_facts(root_fd, root, &facts_dir, &mut profile)?;
     }
 
     // Phase 3: Analyze observed notes
-    let notes_dir = svc.mount.root.join("notes").join("observed");
-    if notes_dir.exists() {
-        analyze_notes(&notes_dir, &mut profile)?;
+    let notes_dir = root.join("notes").join("observed");
+    if crate::safe_fs::metadata(root_fd, Path::new("notes/observed")).is_ok_and(|m| m.is_dir()) {
+        analyze_notes(root_fd, root, &notes_dir, &mut profile)?;
     }
 
     // Sort each dimension by evidence_count descending
@@ -89,9 +96,10 @@ pub fn synthesize_profile(svc: &MemoryService) -> Result<UserProfile> {
 
     // Write profile to .anolisa/user-profile.toml
     let profile_path = svc.mount.meta_dir.join("user-profile.toml");
+    let profile_rel = profile_path.strip_prefix(root).unwrap_or(&profile_path);
     let content = toml::to_string_pretty(&profile)
         .map_err(|e| crate::error::MemoryError::Other(format!("serialize profile: {e}")))?;
-    std::fs::write(&profile_path, &content)?;
+    crate::safe_fs::write(root_fd, profile_rel, content.as_bytes())?;
 
     svc.audit_log(
         AuditEntry::new("mem_dream")
@@ -108,7 +116,12 @@ pub fn synthesize_profile(svc: &MemoryService) -> Result<UserProfile> {
 }
 
 /// Analyze session log files for behavioral patterns.
-fn analyze_session_logs(dir: &Path, profile: &mut UserProfile) -> Result<()> {
+fn analyze_session_logs(
+    root: BorrowedFd<'_>,
+    root_path: &Path,
+    dir: &Path,
+    profile: &mut UserProfile,
+) -> Result<()> {
     let mut tool_frequency: HashMap<String, usize> = HashMap::new();
     let mut search_topics: HashMap<String, usize> = HashMap::new();
     let mut edited_files: HashMap<String, usize> = HashMap::new();
@@ -118,16 +131,20 @@ fn analyze_session_logs(dir: &Path, profile: &mut UserProfile) -> Result<()> {
             Ok(e) => e,
             Err(_) => continue,
         };
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
             continue;
         }
-        profile.sessions_analyzed += 1;
 
-        let content = match std::fs::read_to_string(&path) {
+        let rel = path.strip_prefix(root_path).unwrap_or(&path);
+        let content = match crate::safe_fs::read_to_string(root, rel) {
             Ok(c) => c,
             Err(_) => continue,
         };
+        profile.sessions_analyzed += 1;
 
         for line in content.lines() {
             let entry: serde_json::Value = match serde_json::from_str(line) {
@@ -206,7 +223,12 @@ fn analyze_session_logs(dir: &Path, profile: &mut UserProfile) -> Result<()> {
 }
 
 /// Analyze consolidated facts for profile dimensions.
-fn analyze_facts(dir: &Path, profile: &mut UserProfile) -> Result<()> {
+fn analyze_facts(
+    root: BorrowedFd<'_>,
+    root_path: &Path,
+    dir: &Path,
+    profile: &mut UserProfile,
+) -> Result<()> {
     for category_entry in std::fs::read_dir(dir)? {
         let category_entry = match category_entry {
             Ok(e) => e,
@@ -230,11 +252,15 @@ fn analyze_facts(dir: &Path, profile: &mut UserProfile) -> Result<()> {
                 Ok(e) => e,
                 Err(_) => continue,
             };
+            if !file_entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
             let path = file_entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
-            let content = match std::fs::read_to_string(&path) {
+            let rel = path.strip_prefix(root_path).unwrap_or(&path);
+            let content = match crate::safe_fs::read_to_string(root, rel) {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -290,17 +316,26 @@ fn analyze_facts(dir: &Path, profile: &mut UserProfile) -> Result<()> {
 }
 
 /// Analyze observed notes for additional context.
-fn analyze_notes(dir: &Path, profile: &mut UserProfile) -> Result<()> {
+fn analyze_notes(
+    root: BorrowedFd<'_>,
+    root_path: &Path,
+    dir: &Path,
+    profile: &mut UserProfile,
+) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
         };
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("md") {
             continue;
         }
-        let content = match std::fs::read_to_string(&path) {
+        let rel = path.strip_prefix(root_path).unwrap_or(&path);
+        let content = match crate::safe_fs::read_to_string(root, rel) {
             Ok(c) => c,
             Err(_) => continue,
         };
@@ -447,8 +482,9 @@ mod tests {
         .join("\n");
         std::fs::write(dir.path().join("session-1.jsonl"), log + "\n").unwrap();
 
+        let root = crate::safe_fs::open_root(dir.path()).unwrap();
         let mut profile = UserProfile::default();
-        analyze_session_logs(dir.path(), &mut profile).unwrap();
+        analyze_session_logs(root.as_fd(), dir.path(), dir.path(), &mut profile).unwrap();
 
         let topics: Vec<&str> = profile
             .context
@@ -489,8 +525,9 @@ mod tests {
         .join("\n");
         std::fs::write(dir.path().join("session-1.jsonl"), log + "\n").unwrap();
 
+        let root = crate::safe_fs::open_root(dir.path()).unwrap();
         let mut profile = UserProfile::default();
-        analyze_session_logs(dir.path(), &mut profile).unwrap();
+        analyze_session_logs(root.as_fd(), dir.path(), dir.path(), &mut profile).unwrap();
 
         let topics: Vec<&str> = profile
             .context
@@ -507,5 +544,80 @@ mod tests {
             "only the three recorded rows count as evidence"
         );
         assert_eq!(profile.tool_calls_analyzed, 5);
+    }
+
+    fn setup_profile_service() -> (tempfile::TempDir, MemoryService) {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut config = crate::config::AppConfig::default();
+        config.memory.paths.base_dir = temporary.path().to_string_lossy().into_owned();
+        config.memory.session.base_dir = temporary
+            .path()
+            .join("sessions")
+            .to_string_lossy()
+            .into_owned();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.index.enabled = false;
+        config.memory.git.enabled = false;
+        config.memory.cgroup.enabled = false;
+        config.memory.consolidation.enabled = false;
+        let service = MemoryService::new(config).unwrap();
+        (temporary, service)
+    }
+
+    #[test]
+    fn synthesize_profile_rejects_symlinked_profile_target() {
+        use std::os::unix::fs::symlink;
+
+        let (_tmp, svc) = setup_profile_service();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("outside.toml");
+        std::fs::write(&target, "sentinel").unwrap();
+        symlink(&target, svc.mount.meta_dir.join("user-profile.toml")).unwrap();
+
+        let err = synthesize_profile(&svc).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::error::MemoryError::PathOutsideMount(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "sentinel");
+    }
+
+    #[test]
+    fn synthesize_profile_skips_symlinked_inputs_and_reads_non_utf8_notes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let (_tmp, svc) = setup_profile_service();
+        let outside = tempfile::tempdir().unwrap();
+        let ext_fact = outside.path().join("ext-fact.md");
+        let ext_note = outside.path().join("ext-note.md");
+        let ext_log = outside.path().join("ext-log.jsonl");
+        std::fs::write(&ext_fact, "---\ncategory: lesson\n---\nexternal fact").unwrap();
+        std::fs::write(&ext_note, "---\nhint: preference\n---\nexternal note").unwrap();
+        std::fs::write(&ext_log, "{\"tool\":\"mem_write\",\"path\":\"a.md\"}\n").unwrap();
+
+        let logs_dir = svc.mount.meta_dir.join("session-logs");
+        let facts_dir = svc.mount.root.join("facts").join("lesson");
+        let notes_dir = svc.mount.root.join("notes").join("observed");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::create_dir_all(&facts_dir).unwrap();
+        std::fs::create_dir_all(&notes_dir).unwrap();
+
+        symlink(&ext_log, logs_dir.join("linked.jsonl")).unwrap();
+        symlink(&ext_fact, facts_dir.join("linked.md")).unwrap();
+        symlink(&ext_note, notes_dir.join("linked.md")).unwrap();
+
+        let non_utf8_name = OsStr::from_bytes(b"note-\xff.md");
+        std::fs::write(
+            notes_dir.join(non_utf8_name),
+            "---\nhint: preference\n---\nlocal preference",
+        )
+        .unwrap();
+
+        let profile = synthesize_profile(&svc).unwrap();
+        assert_eq!(profile.tool_calls_analyzed, 0);
+        assert_eq!(profile.preferences.len(), 1);
+        assert_eq!(profile.preferences[0].description, "local preference");
     }
 }
