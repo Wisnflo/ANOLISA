@@ -6,6 +6,7 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::os::fd::AsFd;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -180,25 +181,20 @@ pub fn memory_summary(svc: &MemoryService, recent_limit: usize) -> Result<Memory
             continue;
         }
 
-        let rel_path = path
-            .strip_prefix(&svc.mount.root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .to_string();
+        let rel = path.strip_prefix(&svc.mount.root).unwrap_or(path);
+        let rel_path = rel.to_string_lossy().to_string();
 
         // Skip non-memory files (MEMORY.md index, README.md, etc.)
         if rel_path == "MEMORY.md" || rel_path == "README.md" {
             continue;
         }
 
-        let content = match std::fs::read_to_string(path) {
+        let content = match crate::safe_fs::read_to_string(svc.mount.root_fd.as_fd(), rel) {
             Ok(c) => c,
             Err(_) => continue,
         };
 
-        let meta = dir_entry.metadata().ok();
-        let file_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        summary.total_bytes += file_size;
+        summary.total_bytes += content.len() as u64;
         summary.total_memories += 1;
 
         let fields = parse_summary_scalars(&content);
@@ -339,5 +335,46 @@ mod tests {
         let fm = HashMap::new();
         let list = parse_frontmatter_list(&fm, "concepts");
         assert!(list.is_empty());
+    }
+
+    #[test]
+    fn memory_summary_skips_symlinks_and_reads_non_utf8_names() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let mut config = crate::config::AppConfig::default();
+        config.memory.paths.base_dir = temporary.path().to_string_lossy().into_owned();
+        config.memory.session.base_dir = temporary
+            .path()
+            .join("sessions")
+            .to_string_lossy()
+            .into_owned();
+        config.memory.mount.strategy = crate::mount::MountStrategyKind::Userland;
+        config.memory.index.enabled = false;
+        config.memory.git.enabled = false;
+        config.memory.cgroup.enabled = false;
+        config.memory.consolidation.enabled = false;
+        let svc = MemoryService::new(config).unwrap();
+
+        let outside = tempfile::tempdir().unwrap();
+        let external = outside.path().join("external.md");
+        std::fs::write(&external, "---\ntitle: External\n---\noutside").unwrap();
+
+        let notes_dir = svc.mount.root.join("notes");
+        std::fs::create_dir_all(&notes_dir).unwrap();
+        symlink(&external, notes_dir.join("linked.md")).unwrap();
+
+        let non_utf8_name = OsStr::from_bytes(b"note-\xff.md");
+        let body = "---\ntitle: LocalNote\ncategory: lesson\nsource: manual-write\n---\nbody";
+        std::fs::write(notes_dir.join(non_utf8_name), body).unwrap();
+
+        let summary = memory_summary(&svc, 5).unwrap();
+        assert_eq!(summary.total_memories, 1);
+        assert_eq!(summary.manual_created, 1);
+        assert_eq!(summary.total_bytes, body.len() as u64);
+        assert_eq!(summary.recent_memories.len(), 1);
+        assert_eq!(summary.recent_memories[0].title, "LocalNote");
     }
 }
