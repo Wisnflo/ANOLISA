@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 import hashlib
 import os
 import signal
@@ -48,13 +49,25 @@ def digest(path: Path, cancel: Cancellation) -> str:
 def copy_file(source: Path, destination: Path, cancel: Cancellation, mode: int) -> None:
     """Copy only into a caller-owned staging tree."""
     cancel.check()
+    if source.is_symlink():
+        raise ValueError(f"refusing to copy symlink source: {source}")
+    if destination.is_symlink():
+        raise ValueError(f"refusing to copy into symlink destination: {destination}")
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with source.open("rb") as incoming, destination.open("xb") as outgoing:
-        while chunk := incoming.read(1024 * 1024):
-            cancel.check()
-            outgoing.write(chunk)
-    destination.chmod(mode)
-    cancel.check()
+    created = False
+    try:
+        with source.open("rb") as incoming, destination.open("xb") as outgoing:
+            created = True
+            while chunk := incoming.read(1024 * 1024):
+                cancel.check()
+                outgoing.write(chunk)
+        destination.chmod(mode)
+        cancel.check()
+    except BaseException:
+        if created:
+            with suppress(OSError):
+                destination.unlink()
+        raise
 
 
 def _signal_group(process: subprocess.Popen[bytes], number: int) -> None:
@@ -66,6 +79,8 @@ def _signal_group(process: subprocess.Popen[bytes], number: int) -> None:
 
 def run(command: list[str], cwd: Path, cancel: Cancellation, seconds: int = 1200) -> bytes:
     """Capture bounded output and terminate the command's entire process group."""
+    if isinstance(seconds, bool) or seconds <= 0:
+        raise ValueError(f"command timeout must be positive: {seconds!r}")
     cancel.check()
     print("+ " + " ".join(command), file=sys.stderr, flush=True)
     deadline = time.monotonic() + seconds
